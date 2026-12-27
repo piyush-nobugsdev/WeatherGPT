@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+import json
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -149,6 +150,9 @@ class OpenMeteoProvider:
         *,
         timezone_name: str = "auto",
         forecast_days: int = 7,
+        current_variables: tuple[str, ...] | None = None,
+        hourly_variables: tuple[str, ...] | None = None,
+        daily_variables: tuple[str, ...] | None = None,
     ) -> ForecastResult:
         if not -90 <= latitude <= 90:
             raise ValueError("Latitude must be between -90 and 90.")
@@ -157,18 +161,26 @@ class OpenMeteoProvider:
         if not 1 <= forecast_days <= 16:
             raise ValueError("Forecast days must be between 1 and 16.")
 
-        payload = await self._get_json(
-            FORECAST_URL,
-            {
-                "latitude": latitude,
-                "longitude": longitude,
-                "timezone": timezone_name,
-                "forecast_days": forecast_days,
+        params: dict[str, str | int | float] = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "timezone": timezone_name,
+            "forecast_days": forecast_days,
+        }
+        if current_variables is not None:
+            params["current"] = ",".join(current_variables)
+        if hourly_variables is not None:
+            params["hourly"] = ",".join(hourly_variables)
+        if daily_variables is not None:
+            params["daily"] = ",".join(daily_variables)
+        if current_variables is None and hourly_variables is None and daily_variables is None:
+            params.update({
                 "current": ",".join(CURRENT_VARIABLES),
                 "hourly": ",".join(HOURLY_VARIABLES),
                 "daily": ",".join(DAILY_VARIABLES),
-            },
-        )
+            })
+
+        payload = await self._get_json(FORECAST_URL, params)
         try:
             normalized = _normalize_forecast(payload)
             normalized["retrieved_at"] = datetime.now(timezone.utc)
@@ -179,27 +191,34 @@ class OpenMeteoProvider:
     async def _get_json(
         self, url: str, params: dict[str, str | int | float]
     ) -> dict[str, Any]:
-        try:
-            response = await self._client.get(url, params=params)
-        except httpx.TimeoutException as exc:
-            raise ProviderTimeout("Open-Meteo request timed out.") from exc
-        except httpx.RequestError as exc:
-            raise ProviderUnavailable("Open-Meteo could not be reached.") from exc
+        retries = 2
+        for attempt in range(retries + 1):
+            try:
+                response = await self._client.get(url, params=params)
+            except httpx.TimeoutException as exc:
+                if attempt >= retries:
+                    raise ProviderTimeout("Open-Meteo request timed out.") from exc
+            except httpx.RequestError as exc:
+                if attempt >= retries:
+                    raise ProviderUnavailable("Open-Meteo could not be reached.") from exc
+            else:
+                if response.status_code == 429:
+                    raise ProviderRateLimited("Open-Meteo rate limit was reached.")
+                if response.status_code in {408, 425, 500, 502, 503, 504} and attempt < retries:
+                    continue
+                if not response.is_success:
+                    raise ProviderUnavailable(
+                        f"Open-Meteo returned HTTP {response.status_code}."
+                    )
+                try:
+                    payload = json.loads(response.content.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ProviderInvalidResponse("Open-Meteo returned invalid JSON.") from exc
+                if not isinstance(payload, dict) or payload.get("error") is True:
+                    raise ProviderInvalidResponse("Open-Meteo returned an error payload.")
+                return payload
 
-        if response.status_code == 429:
-            raise ProviderRateLimited("Open-Meteo rate limit was reached.")
-        if not response.is_success:
-            raise ProviderUnavailable(
-                f"Open-Meteo returned HTTP {response.status_code}."
-            )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise ProviderInvalidResponse("Open-Meteo returned invalid JSON.") from exc
-        if not isinstance(payload, dict) or payload.get("error") is True:
-            raise ProviderInvalidResponse("Open-Meteo returned an error payload.")
-        return payload
-
+        raise ProviderUnavailable("Open-Meteo remained unavailable after bounded retries.")
 
 def _normalize_forecast(payload: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {
@@ -217,7 +236,7 @@ def _normalize_forecast(payload: dict[str, Any]) -> dict[str, Any]:
     if current is not None:
         if not isinstance(current, dict) or not isinstance(current.get("time"), str):
             raise ValueError("current data must contain a timestamp.")
-        units = payload.get("current_units") or {}
+        units = _normalize_units(payload.get("current_units") or {})
         values = {key: value for key, value in current.items() if key not in {"time", "interval"}}
         result["current"] = {"time": current["time"], "values": values, "units": units}
 
@@ -233,7 +252,7 @@ def _normalize_forecast(payload: dict[str, Any]) -> dict[str, Any]:
         series = {key: values for key, values in data.items() if key != "time"}
         if any(not isinstance(values, list) or len(values) != len(times) for values in series.values()):
             raise ValueError(f"{group} value arrays must align with timestamps.")
-        units = payload.get(f"{group}_units") or {}
+        units = _normalize_units(payload.get(f"{group}_units") or {})
         result[group] = [
             {
                 "time": timestamp,
@@ -243,3 +262,17 @@ def _normalize_forecast(payload: dict[str, Any]) -> dict[str, Any]:
             for index, timestamp in enumerate(times)
         ]
     return result
+
+def _normalize_units(units: dict[str, Any]) -> dict[str, str]:
+    normalized: dict[str, str] = {}
+    for key, value in units.items():
+        if not isinstance(value, str):
+            normalized[key] = str(value)
+            continue
+        normalized[key] = (
+            value.replace("Â°C", "°C")
+            .replace("Â°", "°")
+            .replace("�C", "°C")
+            .replace("�", "°")
+        )
+    return normalized

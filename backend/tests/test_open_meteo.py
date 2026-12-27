@@ -10,6 +10,7 @@ from backend.app.main import app
 from backend.app.providers.open_meteo import (
     OpenMeteoProvider,
     ProviderInvalidResponse,
+    ProviderUnavailable,
     ProviderRateLimited,
     ProviderTimeout,
 )
@@ -75,6 +76,30 @@ def test_forecast_normalizes_current_hourly_and_daily_data():
             assert result.daily[1].values["temperature_2m_max"] == 28.1
             assert result.timezone == "Asia/Kolkata"
             assert result.retrieved_at.tzinfo is not None
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_forecast_normalizes_mojibake_unit_strings():
+    fixture = load_fixture("open_meteo_forecast_bengaluru.json")
+    fixture["current_units"]["temperature_2m"] = "Â°C"
+    fixture["hourly_units"]["wind_direction_10m"] = "Â°"
+    fixture["daily_units"]["temperature_2m_max"] = "Â°C"
+
+    async def handler(request):
+        return httpx.Response(200, json=fixture)
+
+    provider, client = provider_for(handler)
+
+    async def run():
+        try:
+            result = await provider.get_forecast(12.9, 77.5)
+            assert result.current is not None
+            assert result.current.units["temperature_2m"] == "°C"
+            assert result.hourly[0].units["wind_direction_10m"] == "°"
+            assert result.daily[0].units["temperature_2m_max"] == "°C"
         finally:
             await client.aclose()
 
@@ -192,3 +217,91 @@ def test_weather_route_validates_coordinate_ranges():
             "/api/v1/weather", params={"latitude": 91, "longitude": 77}
         )
     assert response.status_code == 422
+
+
+def test_forecast_requests_only_selected_groups():
+    fixture = load_fixture("open_meteo_forecast_bengaluru.json")
+
+    async def handler(request):
+        assert "current" not in request.url.params
+        assert request.url.params["hourly"] == "precipitation_probability,precipitation"
+        assert "daily" not in request.url.params
+        return httpx.Response(200, json=fixture)
+
+    provider, client = provider_for(handler)
+
+    async def run():
+        try:
+            await provider.get_forecast(
+                12.9,
+                77.5,
+                hourly_variables=("precipitation_probability", "precipitation"),
+            )
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_server_errors_are_retried_at_most_three_attempts():
+    attempts = 0
+
+    async def handler(request):
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503)
+
+    provider, client = provider_for(handler)
+
+    async def run():
+        try:
+            with pytest.raises(ProviderUnavailable):
+                await provider.search_places("Bengaluru")
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+    assert attempts == 3
+
+
+def test_rate_limit_is_not_retried():
+    attempts = 0
+
+    async def handler(request):
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429)
+
+    provider, client = provider_for(handler)
+
+    async def run():
+        try:
+            with pytest.raises(ProviderRateLimited):
+                await provider.search_places("Bengaluru")
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+    assert attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("path", "params"),
+    [
+        ("/api/v1/locations/search", {"name": "Bengaluru"}),
+        ("/api/v1/weather", {"latitude": 12.9, "longitude": 77.5}),
+    ],
+)
+def test_direct_provider_routes_map_invalid_payload_to_provider_unavailable(path, params):
+    async def handler(request):
+        return httpx.Response(200, json={"error": True})
+
+    provider, provider_client = provider_for(handler)
+    with TestClient(app) as client:
+        client.app.state.open_meteo = provider
+        response = client.get(path, params=params)
+
+    asyncio.run(provider_client.aclose())
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "PROVIDER_UNAVAILABLE"

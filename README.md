@@ -1,16 +1,17 @@
 # Weather Intelligence Chatbot
 
 Weatherwise is a conversational weather assistant using Open-Meteo
-forecasts and geocoding. The current backend produces deterministic,
-data-grounded answers; an LLM is planned only for structured question
+forecasts and geocoding. The backend produces deterministic,
+data-grounded answers and optionally uses Gemini for structured query
 interpretation and grounded answer phrasing, never as a weather source.
 
 ## Project status
 
 The repository includes a Next.js chat UI and FastAPI Open-Meteo
 geocoding, forecast, and chat endpoints, with focused backend tests,
-specifications, and sanitized response fixtures. LLM integration,
-frontend automated tests, and deployment hardening remain. See
+specifications, and sanitized response fixtures. Gemini integration is
+implemented with deterministic fallback; frontend automated tests and
+deployment hardening remain. See
 [Provider Migration Audit](docs/MIGRATION_AUDIT.md) and
 [Implementation Plan](WEATHER_CHATBOT_IMPLEMENTATION_PLAN.md).
 
@@ -18,7 +19,7 @@ frontend automated tests, and deployment hardening remain. See
 
 ```powershell
 python -m pip install -r requirements.txt
-python -m uvicorn backend.app.main:app --reload
+python -m uvicorn backend.app.main:app --reload --no-access-log
 ```
 
 The backend exposes `/api/v1/health`, `/api/v1/locations/search`,
@@ -58,4 +59,20 @@ V1 provider scope.
 - [Open-Meteo capability matrix](docs/OPEN_METEO_CAPABILITY_MATRIX.md)
 - [Open-Meteo integration notes](docs/OPEN_METEO_INTEGRATION_NOTES.md)
 - [Provider migration audit](docs/MIGRATION_AUDIT.md)
+
+## LLM configuration
+
+WeatherGPT uses Google Gemini only for schema-validated query interpretation and answer phrasing. Gemini is optional; if it is missing or fails, the backend deterministically falls back to provider-grounded summaries.
+
+Set these server-side environment variables:
+
+```text
+GOOGLE_API_KEY=your-server-side-key
+GEMINI_MODEL=gemini-2.0-flash
+WEATHER_CORS_ORIGINS=http://localhost:3000
+```
+
+Do not expose the key to the frontend or commit `.env`. Copy `.env.example` for variable names only. Backend dates, timezones, locations, and weather API calls remain authoritative; Gemini never calls Open-Meteo. Structured output is Pydantic-validated, answer numbers and warning language are checked against normalized provider data, and failures use deterministic responses.
+
+Open-Meteo requests use bounded retries for timeout, transport, 408, 425, 500, 502, 503, and 504 failures. 4xx responses and 429 rate limits are not retried in a loop.
 
