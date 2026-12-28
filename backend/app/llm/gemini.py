@@ -59,7 +59,7 @@ class GeminiAdapter:
     ) -> None:
         self._client = client
         self.api_key = api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        self.model = model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
         self.timeout_seconds = timeout_seconds
         self.retries = max(0, min(retries, 3))
 
