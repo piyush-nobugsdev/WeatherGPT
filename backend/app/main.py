@@ -1,5 +1,8 @@
 from contextlib import asynccontextmanager
+import json
+import logging
 import os
+import re
 from typing import AsyncIterator
 from uuid import uuid4
 
@@ -7,8 +10,8 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 from starlette.responses import JSONResponse
+from pydantic import BaseModel
 
 from backend.app.providers.open_meteo import (
     ForecastResult,
@@ -26,6 +29,7 @@ from backend.app.schemas.chat import (
     ChatServiceError,
 )
 from backend.app.services.chat import ChatService
+from backend.app.llm.gemini import GeminiAdapter
 
 
 @asynccontextmanager
@@ -33,6 +37,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     timeout = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         app.state.open_meteo = OpenMeteoProvider(client)
+        app.state.llm = GeminiAdapter(client)
         yield
 
 
@@ -56,6 +61,13 @@ async def assign_request_id(request: Request, call_next):
     request.state.request_id = str(uuid4())
     response = await call_next(request)
     response.headers["X-Request-ID"] = request.state.request_id
+    logger.info(json.dumps({
+        "event": "http_request",
+        "request_id": request.state.request_id,
+        "method": request.method,
+        "path": request.url.path,
+        "status": response.status_code,
+    }, ensure_ascii=True))
     return response
 
 
@@ -76,11 +88,6 @@ class LocationResult(BaseModel):
     results: list[GeocodingResult]
 
 
-class ErrorResponse(BaseModel):
-    code: str
-    message: str
-
-
 @app.get("/api/v1/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -88,7 +95,7 @@ async def health() -> dict[str, str]:
 
 @app.post("/api/v1/chat")
 async def chat(request: Request, body: ChatRequest):
-    service = ChatService(request.app.state.open_meteo)
+    service = ChatService(request.app.state.open_meteo, getattr(request.app.state, "llm", None))
     try:
         response = await service.respond(
             body, request_id=request.state.request_id
@@ -127,7 +134,7 @@ async def search_locations(
     except ProviderTimeout as exc:
         raise HTTPException(status_code=504, detail=_error("PROVIDER_TIMEOUT", str(exc))) from exc
     except ProviderInvalidResponse as exc:
-        raise HTTPException(status_code=502, detail=_error("PROVIDER_INVALID_RESPONSE", str(exc))) from exc
+        raise HTTPException(status_code=502, detail=_error("PROVIDER_UNAVAILABLE", str(exc))) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=502, detail=_error("PROVIDER_UNAVAILABLE", str(exc))) from exc
     return LocationResult(results=results)
@@ -156,10 +163,30 @@ async def get_weather(
     except ProviderTimeout as exc:
         raise HTTPException(status_code=504, detail=_error("PROVIDER_TIMEOUT", str(exc))) from exc
     except ProviderInvalidResponse as exc:
-        raise HTTPException(status_code=502, detail=_error("PROVIDER_INVALID_RESPONSE", str(exc))) from exc
+        raise HTTPException(status_code=502, detail=_error("PROVIDER_UNAVAILABLE", str(exc))) from exc
     except ProviderError as exc:
         raise HTTPException(status_code=502, detail=_error("PROVIDER_UNAVAILABLE", str(exc))) from exc
 
 
-def _error(code: str, message: str) -> ErrorResponse:
-    return ErrorResponse(code=code, message=message)
+def _error(code: str, message: str) -> dict[str, str]:
+    return {"code": code, "message": message}
+
+
+class RedactingFilter(logging.Filter):
+    SENSITIVE = ("api_key", "apikey", "authorization", "token", "secret", "cookie")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        for key in self.SENSITIVE:
+            pattern = re.compile(rf"({key}\s*[=:]\s*)[^\s,;]+", re.IGNORECASE)
+            message = pattern.sub(r"\1[REDACTED]", message)
+        record.msg = message
+        record.args = ()
+        return True
+
+
+logging.basicConfig(level=logging.INFO)
+logging.getLogger("uvicorn.access").disabled = True
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("weathergpt")
+logger.addFilter(RedactingFilter())

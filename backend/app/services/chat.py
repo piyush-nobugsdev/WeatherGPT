@@ -25,7 +25,7 @@ from backend.app.schemas.chat import (
     Source,
     WeatherData,
 )
-
+from backend.app.llm.gemini import GeminiAdapter, LLMError
 
 WARNING_PATTERN = re.compile(
     r"\b(warning|warnings|alert|alerts|cyclone|storm warning|severe weather)\b",
@@ -89,20 +89,26 @@ WEATHER_CODES = {
 
 
 class ChatService:
-    def __init__(self, provider: OpenMeteoProvider) -> None:
+    def __init__(
+        self,
+        provider: OpenMeteoProvider,
+        llm: GeminiAdapter | None = None,
+    ) -> None:
         self._provider = provider
+        self._llm = llm
 
     async def respond(
         self, request: ChatRequest, *, request_id: str | None = None
     ) -> ChatResponse:
         request_id = request_id or str(uuid4())
-        intent = _classify_intent(request.message)
-        if intent is None:
+        deterministic_intent = _classify_intent(request.message)
+        if deterministic_intent is None:
             raise ChatServiceError(
                 422,
                 "UNSUPPORTED_REQUEST",
                 "Official weather warnings are not supported. This service provides forecasts, not alert or all-clear information.",
             )
+        intent = await self._interpret_intent(request.message, deterministic_intent)
 
         location = _location_from_message(request.message) or request.location
         if location is None:
@@ -119,6 +125,9 @@ class ChatService:
                 resolved.longitude,
                 timezone_name=resolved.timezone,
                 forecast_days=16 if "next week" in request.message.lower() else 7,
+                current_variables=("temperature_2m", "relative_humidity_2m", "apparent_temperature", "weather_code") if intent == Intent.CURRENT_WEATHER else (("temperature_2m", "weather_code") if intent == Intent.GENERAL_WEATHER_SUMMARY else None),
+                hourly_variables=("precipitation_probability", "precipitation", "weather_code") if intent == Intent.PRECIPITATION_FORECAST else None,
+                daily_variables=("weather_code", "temperature_2m_max", "temperature_2m_min", "precipitation_probability_max") if intent in {Intent.WEATHER_FORECAST, Intent.GENERAL_WEATHER_SUMMARY} else None,
             )
         except ProviderRateLimited as exc:
             raise ChatServiceError(429, "PROVIDER_RATE_LIMITED", str(exc)) from exc
@@ -137,6 +146,18 @@ class ChatService:
         weather = _select_weather(forecast, intent, start, end, timezone)
         limitations: list[str] = []
         answer = _make_answer(resolved, intent, period, weather, limitations)
+        if self._llm is not None and self._llm.configured:
+            try:
+                phrased = await self._llm.phrase_answer(
+                    question=request.message,
+                    location_name=resolved.name,
+                    intent=intent.value,
+                    period_label=period.label,
+                    weather=weather.model_dump(mode="json"),
+                )
+                answer = phrased.answer
+            except LLMError:
+                pass
 
         return ChatResponse(
             request_id=request_id,
@@ -195,6 +216,27 @@ class ChatService:
             longitude=place.longitude,
             timezone=place.timezone or "auto",
         )
+
+    async def _interpret_intent(
+        self,
+        message: str,
+        deterministic_intent: Intent,
+    ) -> Intent:
+        if self._llm is None or not self._llm.configured:
+            return deterministic_intent
+        try:
+            parsed = await self._llm.interpret_intent(message)
+            if parsed.intent == "weather_warning":
+                raise ChatServiceError(
+                    422,
+                    "UNSUPPORTED_REQUEST",
+                    "Official weather warnings are not supported. This service provides forecasts, not alert or all-clear information.",
+                )
+            if parsed.intent == "ambiguous":
+                return deterministic_intent
+            return Intent(parsed.intent)
+        except LLMError:
+            return deterministic_intent
 
 
 def _location_from_message(message: str) -> LocationInput | None:
