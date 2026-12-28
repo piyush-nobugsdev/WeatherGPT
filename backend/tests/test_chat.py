@@ -5,6 +5,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx
+from pydantic import ValidationError
 from fastapi.testclient import TestClient
 import pytest
 
@@ -17,6 +18,18 @@ from zoneinfo import ZoneInfo
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.mark.parametrize("language", ["en", "hi", "kn", "te"])
+def test_chat_request_accepts_supported_language_codes(language):
+    request = ChatRequest(message="Weather now", language=language)
+
+    assert request.language == language
+
+
+def test_chat_request_rejects_unsupported_language_code():
+    with pytest.raises(ValidationError):
+        ChatRequest(message="Weather now", language="fr")
 
 
 def load_fixture(name: str) -> dict:
@@ -264,7 +277,7 @@ def test_timezone_boundary_tonight_crosses_midnight():
 class FailingLLM:
     configured = True
 
-    async def interpret_intent(self, message):
+    async def interpret_intent(self, message, **kwargs):
         raise LLMError("mock failure")
 
     async def phrase_answer(self, **kwargs):

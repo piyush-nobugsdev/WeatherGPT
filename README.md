@@ -1,6 +1,6 @@
 # Weather Intelligence Chatbot
 
-Weatherwise is a conversational weather assistant using Open-Meteo
+WeatherGPT is a conversational weather assistant using Open-Meteo
 forecasts and geocoding. The backend produces deterministic,
 data-grounded answers and optionally uses Gemini for structured query
 interpretation and grounded answer phrasing, never as a weather source.

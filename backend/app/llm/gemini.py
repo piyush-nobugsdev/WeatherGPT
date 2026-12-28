@@ -59,7 +59,7 @@ class GeminiAdapter:
     ) -> None:
         self._client = client
         self.api_key = api_key or os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+        self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         self.timeout_seconds = timeout_seconds
         self.retries = max(0, min(retries, 3))
 
@@ -67,15 +67,23 @@ class GeminiAdapter:
     def configured(self) -> bool:
         return bool(self.api_key)
 
-    async def interpret_intent(self, message: str) -> StructuredIntent:
+    async def interpret_intent(
+        self,
+        message: str,
+        *,
+        conversation_context: list[dict[str, str]] | None = None,
+    ) -> StructuredIntent:
         prompt = (
             "Interpret the weather question. Return only a JSON object. "
             "The backend, not this response, will resolve locations and dates. "
+            "Use any prior conversation turns only to resolve follow-up intent. "
             "Choose intent: current_weather, weather_forecast, precipitation_forecast, "
             "general_weather_summary, weather_warning, or ambiguous. "
             "Choose only metrics relevant to the question. Do not calculate dates."
         )
-        result = await self._generate(prompt, message)
+        result = await self._generate(
+            prompt, message, conversation_context=conversation_context
+        )
         try:
             return StructuredIntent.model_validate_json(result)
         except (ValidationError, json.JSONDecodeError) as exc:
@@ -89,22 +97,39 @@ class GeminiAdapter:
         intent: str,
         period_label: str,
         weather: dict[str, Any],
+        language: str = "en",
+        conversation_context: list[dict[str, str]] | None = None,
     ) -> GroundedAnswer:
+        language_names = {
+            "en": "English",
+            "hi": "Hindi",
+            "kn": "Kannada",
+            "te": "Telugu",
+        }
+        language_name = language_names.get(language, "English")
         payload = {
             "question": question,
             "location": location_name,
             "intent": intent,
             "period": period_label,
+            "language": language_name,
             "normalized_weather": weather,
         }
         prompt = (
-            "Write a concise weather answer using ONLY the normalized_weather object. "
+            f"Write a concise, natural, conversational weather answer in {language_name} "
+            "using ONLY the normalized_weather object. "
+            "Use prior conversation turns only for conversational continuity. "
             "Never invent a value, warning, observation, or official status. "
             "Missing fields are unavailable. Do not convert daily values into hourly values. "
+            "Do not mention Open-Meteo or any third-party weather provider name. "
             "Do not use warning, alert, all-clear, official, station, observed, or guarantee language. "
             "Return only JSON with an 'answer' string."
         )
-        text = await self._generate(prompt, json.dumps(payload, ensure_ascii=False))
+        text = await self._generate(
+            prompt,
+            json.dumps(payload, ensure_ascii=False),
+            conversation_context=conversation_context,
+        )
         try:
             answer = GroundedAnswer.model_validate_json(text)
         except (ValidationError, json.JSONDecodeError) as exc:
@@ -113,14 +138,66 @@ class GeminiAdapter:
             raise LLMError("Gemini answer could not be validated as grounded.")
         return answer
 
-    async def _generate(self, prompt: str, input_text: str) -> str:
+    async def chat_reply(
+        self,
+        *,
+        message: str,
+        location_name: str | None = None,
+        language: str = "en",
+        conversation_context: list[dict[str, str]] | None = None,
+    ) -> GroundedAnswer:
+        language_names = {
+            "en": "English",
+            "hi": "Hindi",
+            "kn": "Kannada",
+            "te": "Telugu",
+        }
+        language_name = language_names.get(language, "English")
+        context_note = f" The user's selected location is {location_name}." if location_name else ""
+        prompt = (
+            f"You are WeatherGPT, a friendly conversational weather assistant. "
+            f"Reply naturally and concisely in {language_name}.{context_note} "
+            "The user sent a greeting, small talk, or a non-weather message. "
+            "Respond politely to what they said and ask what weather information they would like to know. "
+            "Do not invent any temperatures, forecasts, warnings, alerts, or weather numbers. "
+            "Do not mention Open-Meteo or any third-party weather provider name. "
+            "Return only JSON with an 'answer' string."
+        )
+        text = await self._generate(
+            prompt,
+            message,
+            conversation_context=conversation_context,
+        )
+        try:
+            return GroundedAnswer.model_validate_json(text)
+        except (ValidationError, json.JSONDecodeError) as exc:
+            raise LLMError("Gemini returned invalid chat reply JSON.") from exc
+
+    async def _generate(
+        self,
+        prompt: str,
+        input_text: str,
+        *,
+        conversation_context: list[dict[str, str]] | None = None,
+    ) -> str:
         if not self.configured:
             raise LLMError("Gemini credentials are not configured.")
+
+        contents: list[dict[str, Any]] = []
+        if conversation_context:
+            for item in conversation_context[-12:]:
+                role = item.get("role")
+                content = item.get("content", "").strip()
+                if not content or role not in {"user", "assistant"}:
+                    continue
+                gemini_role = "model" if role == "assistant" else "user"
+                contents.append({"role": gemini_role, "parts": [{"text": content}]})
+        contents.append({"role": "user", "parts": [{"text": input_text}]})
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
         body = {
             "systemInstruction": {"parts": [{"text": prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": input_text}]}],
+            "contents": contents,
             "generationConfig": {
                 "temperature": 0,
                 "responseMimeType": "application/json",
@@ -145,7 +222,8 @@ class GeminiAdapter:
                 continue
             else:
                 if response.status_code in {429, 400, 401, 403, 404}:
-                    raise LLMError("Gemini rejected or rate-limited the request.")
+                    logger.warning("Gemini API rejected request with HTTP %s (model=%s)", response.status_code, self.model)
+                    raise LLMError(f"Gemini rejected or rate-limited the request (HTTP {response.status_code}).")
                 if not response.is_success:
                     last_error = RuntimeError(f"Gemini returned HTTP {response.status_code}.")
                 else:

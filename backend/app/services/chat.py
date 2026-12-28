@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -26,6 +27,13 @@ from backend.app.schemas.chat import (
     WeatherData,
 )
 from backend.app.llm.gemini import GeminiAdapter, LLMError
+
+logger = logging.getLogger("weathergpt.chat")
+
+CONVERSATIONAL_PATTERN = re.compile(
+    r"^\s*(hi|hello|hey|good morning|good afternoon|good evening|how are you|who are you|what can you do|help|thanks|thank you|bye|goodbye|ok|okay)\b[.!?]*\s*$",
+    re.IGNORECASE,
+)
 
 WARNING_PATTERN = re.compile(
     r"\b(warning|warnings|alert|alerts|cyclone|storm warning|severe weather)\b",
@@ -108,7 +116,51 @@ class ChatService:
                 "UNSUPPORTED_REQUEST",
                 "Official weather warnings are not supported. This service provides forecasts, not alert or all-clear information.",
             )
-        intent = await self._interpret_intent(request.message, deterministic_intent)
+        context_items = [
+            {"role": item.role, "content": item.content}
+            for item in request.conversation_context
+        ]
+
+        if CONVERSATIONAL_PATTERN.match(request.message):
+            location = request.location
+            resolved = ResolvedLocation(
+                name=location.place_name if location and location.place_name else "Your location",
+                country=location.country if location else None,
+                admin1=location.admin1 if location else None,
+                admin2=location.admin2 if location else None,
+                latitude=location.latitude if location and location.latitude is not None else 0.0,
+                longitude=location.longitude if location and location.longitude is not None else 0.0,
+                timezone=location.timezone if location and location.timezone else "UTC",
+            )
+            now_iso = datetime.now(ZoneInfo(resolved.timezone)).isoformat()
+            answer = "Hi! I'm WeatherGPT. What would you like to know about the weather today?"
+            if self._llm is not None and self._llm.configured:
+                try:
+                    reply = await self._llm.chat_reply(
+                        message=request.message,
+                        location_name=location.place_name if location else None,
+                        language=request.language,
+                        conversation_context=context_items,
+                    )
+                    answer = reply.answer
+                except LLMError as exc:
+                    logger.warning("Gemini chat_reply failed, using fallback: %s", exc)
+            return ChatResponse(
+                request_id=request_id,
+                answer=answer,
+                resolved_location=resolved,
+                intent=Intent.GENERAL_WEATHER_SUMMARY,
+                period=Period(start=now_iso, end=now_iso, label="Conversation"),
+                weather=WeatherData(),
+                sources=[Source(retrieved_at=now_iso)],
+                limitations=[],
+            )
+
+        intent = await self._interpret_intent(
+            request.message,
+            deterministic_intent,
+            conversation_context=context_items,
+        )
 
         location = _location_from_message(request.message) or request.location
         if location is None:
@@ -154,10 +206,12 @@ class ChatService:
                     intent=intent.value,
                     period_label=period.label,
                     weather=weather.model_dump(mode="json"),
+                    language=request.language,
+                    conversation_context=context_items,
                 )
                 answer = phrased.answer
-            except LLMError:
-                pass
+            except LLMError as exc:
+                logger.warning("Gemini phrase_answer failed, using fallback: %s", exc)
 
         return ChatResponse(
             request_id=request_id,
@@ -221,11 +275,15 @@ class ChatService:
         self,
         message: str,
         deterministic_intent: Intent,
+        *,
+        conversation_context: list[dict[str, str]] | None = None,
     ) -> Intent:
         if self._llm is None or not self._llm.configured:
             return deterministic_intent
         try:
-            parsed = await self._llm.interpret_intent(message)
+            parsed = await self._llm.interpret_intent(
+                message, conversation_context=conversation_context
+            )
             if parsed.intent == "weather_warning":
                 raise ChatServiceError(
                     422,
@@ -235,7 +293,8 @@ class ChatService:
             if parsed.intent == "ambiguous":
                 return deterministic_intent
             return Intent(parsed.intent)
-        except LLMError:
+        except LLMError as exc:
+            logger.warning("Gemini interpret_intent failed, using fallback: %s", exc)
             return deterministic_intent
 
 
@@ -367,8 +426,8 @@ def _make_answer(
             details.append(f"{humidity}% relative humidity")
         if not details:
             limitations.append("The provider response did not include displayable current weather values.")
-            return f"Open-Meteo did not return current weather details for {location_name}."
-        return f"{location_name} is currently {', '.join(details)}. This is Open-Meteo model data."
+            return f"Current weather details are not available for {location_name}."
+        return f"{location_name} is currently {', '.join(details)}. This is model-based weather data."
 
     if intent == Intent.PRECIPITATION_FORECAST:
         records = weather.hourly
@@ -383,7 +442,7 @@ def _make_answer(
             if row["values"].get("precipitation") is not None
         ]
         if probability:
-            detail = f"Open-Meteo's precipitation probability for {location_name} {period.label.lower()} ranges from {min(probability)}% to {max(probability)}%"
+            detail = f"The precipitation probability for {location_name} {period.label.lower()} ranges from {min(probability)}% to {max(probability)}%"
             if amounts:
                 detail += f", with hourly precipitation values from {min(amounts)} to {max(amounts)} mm"
             return detail + ". This is a model forecast, not an official warning."
@@ -404,13 +463,13 @@ def _make_answer(
         if code is not None and int(code) in WEATHER_CODES:
             parts.append(WEATHER_CODES[int(code)])
         if parts:
-            return f"For {location_name} on {record['time']}, the forecast shows {' and '.join(parts)}. Source: Open-Meteo."
+            return f"For {location_name} on {record['time']}, the forecast shows {' and '.join(parts)}."
     if weather.current is not None:
         values = weather.current.get("values", {})
         temperature = values.get("temperature_2m")
         if temperature is not None:
             unit = weather.current.get("units", {}).get("temperature_2m", "°C")
             limitations.append(f"Daily forecast details for {period.label.lower()} were unavailable; current conditions are shown instead.")
-            return f"{location_name} is currently {temperature}{unit}. Open-Meteo did not return the requested daily forecast detail."
+            return f"{location_name} is currently {temperature}{unit}. The requested daily forecast detail was not available."
     limitations.append(f"Weather data were not available for {period.label.lower()}.")
-    return f"I couldn't find weather data for {location_name} {period.label.lower()} in the available Open-Meteo forecast."
+    return f"I couldn't find weather data for {location_name} {period.label.lower()} in the available forecast."

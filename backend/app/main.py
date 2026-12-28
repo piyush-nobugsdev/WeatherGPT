@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import os
+from pathlib import Path
 import re
 from typing import AsyncIterator
 from uuid import uuid4
@@ -32,8 +33,24 @@ from backend.app.services.chat import ChatService
 from backend.app.llm.gemini import GeminiAdapter
 
 
+def _load_dotenv(path: Path | None = None) -> None:
+    env_path = path or Path(__file__).resolve().parents[2] / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    _load_dotenv()
     timeout = httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=3.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         app.state.open_meteo = OpenMeteoProvider(client)

@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from backend.app.providers.open_meteo import ForecastResult, GeocodingResult
 
 
+LanguageCode = Literal["en", "hi", "kn", "te"]
+
+
 class Intent(StrEnum):
     CURRENT_WEATHER = "current_weather"
     WEATHER_FORECAST = "weather_forecast"
@@ -85,6 +88,7 @@ class ChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=1000)
     location: LocationInput | None = None
+    language: LanguageCode = "en"
     conversation_context: list[ConversationItem] = Field(default_factory=list, max_length=12)
 
     @field_validator("message")
